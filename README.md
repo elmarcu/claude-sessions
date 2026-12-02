@@ -23,6 +23,7 @@ Filter [content]: redis
 - **Fork from an earlier message.** Start a new session that continues from the turn where your search matched, leaving the original untouched (experimental, see below).
 - **Start named sessions** in the project's folder, without leaving the script.
 - **Merge sessions.** Start a new session that picks up two or more earlier ones, from handoff notes each session's own Claude writes.
+- **Compact sessions.** Have Claude summarise a long session with instructions aimed at keeping decisions, exact names and open tasks, in place or as a renamed copy.
 - **Delete sessions,** including their subagent transcripts and tool results, after a confirmation.
 - **Useful columns:** last modified, size, how many messages you typed, git branch, short ID and title (your `/rename` title, else Claude's generated title, else your first message).
 - **Finds the right project on its own** (see below).
@@ -104,6 +105,7 @@ Commands use the numbers of the list you're looking at, so you can filter first 
 | `c 3` · `c 1,4` · `c 2-5` | Clone one or more sessions |
 | `f 3` | Fork session #3 from the turn where the content search matched (experimental) |
 | `m 2,5 my-name` · `m 2,5 my-name --fast` | Merge sessions #2 and #5 into a new session called `my-name` (asked for if left out) |
+| `k 3` · `k 3 retry policy` · `k 3 --clone` | Compact session #3 in place (asks to confirm), optionally focusing on a topic; with `--clone`, compact a renamed copy instead |
 | `d 3` · `d 1,4` · `d 2-5` | Delete one or more sessions (asks to confirm) |
 | `q` | Quit |
 
@@ -126,6 +128,31 @@ The transcripts aren't joined: two conversations back to back, with their tool c
 
 Writing each note takes one Claude call over that session's history, typically 10–60 seconds, and counts toward your usage. With `--fast`, the script skips those calls and builds a digest from each file instead: your prompts, the files Claude edited and its last reply. It's instant and free, but it misses most decisions and their reasons. The script also falls back to a digest when a note can't be written.
 
+#### Compacting sessions (`k`)
+
+`k` runs Claude Code's own `/compact` on a session, without opening it:
+
+```sh
+claude -p --resume <id> "/compact <instructions>"
+```
+
+Compacting never deletes anything from the session file. Claude adds a marker and a summary after the existing messages, and from then on resuming the session loads the summary instead of the full history. To keep that summary useful, the script's instructions ask Claude to keep:
+
+- the goal and the current state of the work;
+- every decision with its reason;
+- exact file paths, commands, IDs, versions, config values and error messages, unchanged;
+- your preferences and corrections;
+- what was tried and failed, and why;
+- open tasks and next steps;
+- the path to the full transcript, so the compacted session can search it for anything the summary left out.
+
+Any words after the session number are added as a focus (`k 3 retry policy`).
+
+- **In place (default):** compacts the session itself, after a confirmation.
+- **`--clone`:** asks for a name (default `<title>_compacted`), copies the session the same way `c` does, and compacts the copy. The original stays exactly as it was.
+
+Afterwards the script shows the token count before and after, and `p` on the session shows the summary, labelled as such, so you can check it. Compacting takes one Claude call over the session's history, typically 10–60 seconds, and counts toward your usage.
+
 ## How it works
 
 Claude Code stores each session as a JSON Lines file at `~/.claude/projects/<project>/<session-id>.jsonl`, with an optional `<session-id>/` folder for subagent transcripts and tool results. The script reads those files directly:
@@ -136,11 +163,12 @@ Claude Code stores each session as a JSON Lines file at `~/.claude/projects/<pro
 - **Preview** finds the first matching line, then uses `jq` to show the messages you and Claude wrote around it. If the match is inside a tool call or its output, it marks the message that led to it.
 - **New** runs `claude --name <name>` from the project's folder.
 - **Merge** collects a handoff note (or digest) per session and starts a new named session with them as its first message.
+- **Compact** runs `/compact` in print mode with custom instructions, on the session or on a copy, then reads the token counts from the marker Claude writes.
 - **Delete** removes the file and its side folder.
 
 ## Compatibility
 
-- Tested on macOS (Bash 3.2, BSD tools) with Claude Code 2.1.311 to 2.1.323.
+- Tested on macOS (Bash 3.2, BSD tools) with Claude Code 2.1.311 to 2.1.331.
 - On Linux, the macOS/GNU differences (`stat`, `date`, UUIDs, `Esc` timing) are handled by explicit branches, which were tested with GNU-style stand-ins but **not yet on a real Linux machine**. Reports and fixes are welcome.
 - The session file format is internal to Claude Code and undocumented, so a future Claude Code release could change it. If titles or columns look wrong after an update, please open an issue with your Claude Code version.
 

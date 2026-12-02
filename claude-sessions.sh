@@ -70,13 +70,14 @@ resolve_project_dir() {
 # since read with a tab IFS collapses empty columns).
 # Title: last custom-title, else Claude's generated ai-title, else first summary /
 # plain-text user message.
-# Turns: user messages you typed (not tool results or system-injected text).
+# Turns: user messages you typed (not tool results, system-injected text or
+# compaction summaries).
 read_session() {
   jq -Rrn '
     [inputs | fromjson? | objects] as $l
     | ([$l[] | .cwd // empty | select(. != "")] | first // "-") as $cwd
     | ([$l[] | .gitBranch // empty | select(. != "" and . != "HEAD")] | last // "-") as $branch
-    | ([$l[] | select(.type == "user")
+    | ([$l[] | select(.type == "user" and .isCompactSummary != true)
         | (.message.content? // "")
         | if type == "array" then (map(select(.type == "text") | .text // "") | first // "")
           elif type == "string" then .
@@ -310,13 +311,13 @@ new_session() {
 }
 
 # jq helpers shared by preview and fork: a message's text, and whether it's a
-# prompt you typed (not a tool result or system-injected text).
+# prompt you typed (not a tool result, system-injected text or compaction summary).
 JQ_DEFS='
   def txt: (.message.content? // "")
     | if type == "string" then .
       elif type == "array" then (map(select(.type? == "text") | .text // "") | join("\n"))
       else "" end;
-  def prompt: .type == "user" and (txt | . != "" and (startswith("<") | not));
+  def prompt: .type == "user" and .isCompactSummary != true and (txt | . != "" and (startswith("<") | not));
   def entries: [inputs] | to_entries
     | [.[] | (.value | fromjson? // null) as $e | select($e | type == "object") | {line: (.key + 1), e: $e}];
 '
@@ -341,16 +342,18 @@ preview_session() {
           | (if $s > 0 then "… " else "" end) + .[$s:$s + $n] + (if $s + $n < length then " …" else "" end)
         end;
       entries as $all
-      | [$all[] | select(.e | prompt or (.type == "assistant" and (txt != "")))] as $d
+      | [$all[] | select(.e | prompt or .isCompactSummary == true or (.type == "assistant" and (txt != "")))] as $d
       | if ($d | length) == 0 then "(no messages to show)" else
           (([$d | to_entries[] | select(.value.line <= $m)] | last | .key) // 0) as $c
           # With a match: 2 messages either side of it. Without: the last 5.
           | (if $q == "" then 4 else 2 end) as $before
           | [range([$c - $before, 0] | max; [$c + 3, ($d | length)] | min)]
-          | map(. as $k | $d[$k]
+          | map(. as $k | $d[$k] | (.e.isCompactSummary == true) as $sum
               | (if $k == $c and $q != "" then ">> " else "   " end)
-                + (if .e.type == "user" then "You" else "Claude" end) + ":\n      "
-                + (.e | txt | around(if $k == $c then 1500 else 300 end) | mark | gsub("\n"; "\n      "))
+                + (if $sum then "Summary (from compacting)"
+                   elif .e.type == "user" then "You" else "Claude" end) + ":\n      "
+                + (.e | txt | around(if $sum then 4000 elif $k == $c then 1500 else 300 end)
+                   | mark | gsub("\n"; "\n      "))
                 + (if $k == $c and $q != "" and .line != $m then "\n      (the match itself is in a tool call or result that follows)" else "" end))
           | join("\n\n")
         end
@@ -469,29 +472,83 @@ delete_sessions() {
   done
 }
 
+# Title to build new names from: the session's title, else its ID.
+base_title() {
+  if [ "${TITLES[$1]}" = "(no title)" ]; then echo "${UIDS[$1]}"; else echo "${TITLES[$1]}"; fi
+}
+
+# Copies session $1 under a new ID titled $2, and sets CLONED_ID to that ID.
+clone_one() {
+  local i=$1 title=$2 new
+  new="$(new_uuid)" || { echo "Can't generate a session ID (install uuidgen)"; return 1; }
+  # Every line carries the session ID; rewrite it so the copy is its own session.
+  sed "s/${UIDS[i]}/$new/g" "${FILES[i]}" > "$PROJECT_DIR/$new.jsonl" || { echo "Failed to clone ${UIDS[i]}"; return 1; }
+  jq -nc --arg t "$title" --arg s "$new" '{type: "custom-title", customTitle: $t, sessionId: $s}' >> "$PROJECT_DIR/$new.jsonl"
+  if [ -d "$PROJECT_DIR/${UIDS[i]}" ]; then
+    cp -R "$PROJECT_DIR/${UIDS[i]}" "$PROJECT_DIR/$new"
+  fi
+  CLONED_ID=$new
+  echo "Cloned ${UIDS[i]} -> $new | $title"
+}
+
 # Copies each selected session under a new ID, titled "<title>_forked".
 clone_sessions() {
-  local i new title
+  local i
   for i in "${SELECTED[@]}"; do
-    new="$(new_uuid)" || { echo "Can't generate a session ID (install uuidgen)"; return; }
-    title="${TITLES[i]}"
-    [ "$title" = "(no title)" ] && title="${UIDS[i]}"
-    title="${title}_forked"
-    # Every line carries the session ID; rewrite it so the copy is its own session.
-    sed "s/${UIDS[i]}/$new/g" "${FILES[i]}" > "$PROJECT_DIR/$new.jsonl" || { echo "Failed to clone ${UIDS[i]}"; continue; }
-    jq -nc --arg t "$title" --arg s "$new" '{type: "custom-title", customTitle: $t, sessionId: $s}' >> "$PROJECT_DIR/$new.jsonl"
-    if [ -d "$PROJECT_DIR/${UIDS[i]}" ]; then
-      cp -R "$PROJECT_DIR/${UIDS[i]}" "$PROJECT_DIR/$new"
-    fi
-    echo "Cloned ${UIDS[i]} -> $new | $title"
+    clone_one "$i" "$(base_title "$i")_forked"
   done
+}
+
+COMPACT_INSTRUCTIONS="Write the summary so the work can continue without the earlier messages. \
+Keep: the goal and the current state of the work; every decision with its reason; exact file paths, \
+commands, IDs, versions, config values and error messages, copied as they were, not generalised; \
+the user's preferences and corrections; approaches that were tried and failed, and why; \
+open tasks and next steps."
+
+# Compacts session $1 with Claude's /compact, using instructions aimed at keeping
+# context. $2 is an optional focus. With $3=1, compacts a renamed copy instead,
+# leaving the original as it was. Either way the file keeps every earlier message;
+# compacting only changes what Claude loads on resume.
+compact_session() {
+  local i=$1 focus=$2 clone=$3 title name ans id file cwd instr tokens
+  title="$(base_title "$i")"
+  if ((clone)); then
+    read -e -r -p "Name for the compacted copy [${title}_compacted]: " name
+    clone_one "$i" "${name:-${title}_compacted}" || return 1
+    id=$CLONED_ID file="$PROJECT_DIR/$CLONED_ID.jsonl"
+  else
+    echo "After compacting, resuming \"$title\" loads Claude's summary instead of the full history."
+    echo "Earlier messages stay in the file. Use --clone to compact a copy instead."
+    read -r -p "Compact ${UIDS[i]} in place? [y/N] " ans
+    [[ $ans == [yY] ]] || { echo "Cancelled."; return 1; }
+    id=${UIDS[i]} file=${FILES[i]}
+  fi
+  # The transcript path lets the compacted session search the full history later.
+  instr="$COMPACT_INSTRUCTIONS Include this path in the summary, saying it holds the full earlier \
+transcript as JSON Lines that can be searched with grep: $file"
+  [ -n "$focus" ] && instr+=" Pay particular attention to: $focus"
+  command -v claude >/dev/null || { echo '`claude` not found on PATH'; return 1; }
+  cwd="${CWDS[i]}"
+  echo "Compacting $id (this can take a minute)..."
+  if ! (
+    [ -n "$cwd" ] && [ -d "$cwd" ] && cd "$cwd"
+    claude -p --resume "$id" "/compact $instr" </dev/null
+  ); then
+    echo "Compaction failed."
+    return 1
+  fi
+  # Token counts Claude recorded in the compaction marker.
+  tokens="$(jq -Rrn '[inputs | fromjson? | objects
+      | select(.type == "system" and .subtype == "compact_boundary") | .compact_metadata] | last
+    | select(. != null) | "\(.pre_tokens) → \(.post_tokens // "?") tokens"' "$file")"
+  echo "Compacted $id${tokens:+: $tokens}. Use p to read the summary."
 }
 
 # Reads and runs one command against the current (filtered) list. Returns 1 to quit.
 run_command() {
-  local cmd rest sel name fast
+  local cmd rest sel name fast clone
   echo "<n|id> open · p <n> preview · n [name] new · c <n,n-m|id...> clone · f <n> fork at match"
-  echo "m <n,n...> [name] [--fast] merge · d <n,n-m|id...> delete · q quit"
+  echo "m <n,n...> [name] [--fast] merge · k <n> [focus] [--clone] compact · d <n,n-m|id...> delete · q quit"
   read -e -r -p "> " cmd || return 1
   cmd="$(echo "$cmd" | xargs)"
   [ -z "$cmd" ] && return 0
@@ -518,6 +575,17 @@ run_command() {
       read -r sel name <<< "$rest"
       if parse_selection "$sel"; then
         merge_sessions "$name" "$fast" && return 0
+      fi ;;
+    "k "*)
+      rest=" ${cmd:2} " clone=0
+      [[ $rest == *" --clone "* ]] && { clone=1; rest="${rest// --clone / }"; }
+      read -r sel name <<< "$rest"
+      if parse_selection "$sel"; then
+        if [ ${#SELECTED[@]} -ne 1 ]; then
+          echo "Pick exactly one session to compact."
+        else
+          compact_session "${SELECTED[0]}" "$name" "$clone"
+        fi
       fi ;;
     "d "*)
       parse_selection "${cmd:2}" && delete_sessions ;;
