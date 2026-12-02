@@ -382,6 +382,80 @@ fork_at_match() {
   run_claude "${CWDS[i]}" --resume "${UIDS[i]}" --resume-session-at "$uuid" --fork-session --name "${title}_forked"
 }
 
+HANDOFF_PROMPT="Write a handoff note so another Claude session can continue this work without \
+reading this conversation. Use these headings: Goal, Current state, Decisions (with the reasons), \
+Files changed, Open tasks and next steps, Gotchas. Be specific: names, paths, commands, IDs. \
+Keep it under 500 words. Reply with the note only."
+
+# Asks session $1's own Claude for a handoff note. It runs in print mode with no
+# tools and isn't saved, so the original session is left unchanged.
+handoff_note() {
+  local i=$1
+  command -v claude >/dev/null || return 1
+  (
+    [ -n "${CWDS[i]}" ] && [ -d "${CWDS[i]}" ] && cd "${CWDS[i]}"
+    claude -p --resume "${UIDS[i]}" --no-session-persistence --tools "" "$HANDOFF_PROMPT" </dev/null
+  )
+}
+
+# A digest of session $1 built from its file, without calling Claude: your
+# prompts, the files Claude edited and its last reply.
+digest_session() {
+  jq -Rrn "$JQ_DEFS"'
+    entries | map(.e) as $es
+    | [$es[] | select(prompt) | txt | gsub("\\s+"; " ") | .[:300]] as $p
+    | (([$es[] | select(.type == "assistant" and (txt != "")) | txt] | last) // "") as $last
+    | ([$es[] | select(.type == "assistant") | .message.content[]?
+        | select(.type? == "tool_use" and (.name | IN("Edit", "Write", "MultiEdit", "NotebookEdit")))
+        | .input.file_path // .input.notebook_path // empty] | unique) as $files
+    | "Your prompts (\($p | length)):\n"
+      + ($p | if length > 30 then .[:5] + ["…"] + .[-25:] else . end | map("- " + .) | join("\n"))
+      + "\n\nFiles Claude edited:\n"
+      + (if ($files | length) == 0 then "- (none)" else ($files | map("- " + .) | join("\n")) end)
+      + "\n\nClaude'"'"'s last reply:\n" + ($last | .[:1500])
+  ' "${FILES[$1]}"
+}
+
+# Starts a new session named $1 seeded with notes from the selected sessions.
+# $2=1 uses the quick digests instead of asking each session for a handoff note.
+merge_sessions() {
+  local name=$1 fast=$2 i k=0 note cwd label prompt paths="" others=""
+  ((${#SELECTED[@]} >= 2)) || { echo "Pick at least two sessions to merge (e.g. m 2,5)."; return 1; }
+  for i in "${SELECTED[@]}"; do echo "  ${UIDS[i]} | ${TITLES[i]}"; done
+  [ -n "$name" ] || read -e -r -p "Name for the merged session: " name
+  [ -n "$name" ] || { echo "Cancelled."; return 1; }
+  # The new session starts in the first session's folder; other folders are listed.
+  cwd="${CWDS[${SELECTED[0]}]}"
+  [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$(project_cwd)"
+  if ((fast)); then
+    label="digests (extracted automatically from each transcript, so decisions and reasons may be missing)"
+  else
+    label="handoff notes (each written by that session's own Claude)"
+  fi
+  prompt="This session merges ${#SELECTED[@]} earlier Claude Code sessions. Their $label are below."
+  for i in "${SELECTED[@]}"; do
+    k=$((k + 1))
+    if ((fast)); then
+      note="$(digest_session "$i")"
+    else
+      echo "Asking session $k/${#SELECTED[@]} (${TITLES[i]}) for a handoff note..."
+      if ! note="$(handoff_note "$i")" || [ -z "$note" ]; then
+        echo "  Couldn't get a note from Claude; using a quick digest instead."
+        note="(Automatic digest; Claude couldn't write a handoff note.)"$'\n'"$(digest_session "$i")"
+      fi
+    fi
+    prompt+=$'\n\n'"## Session $k: ${TITLES[i]} (${UIDS[i]}, folder ${CWDS[i]:-unknown})"$'\n\n'"$note"
+    paths+=$'\n'"- ${FILES[i]}"
+    [ -n "${CWDS[i]}" ] && [ "${CWDS[i]}" != "$cwd" ] && others+=$'\n'"- ${CWDS[i]}"
+  done
+  [ -n "$others" ] && prompt+=$'\n\n'"This session runs in $cwd. The other sessions worked in:$others"
+  prompt+=$'\n\n'"If you need a detail the notes leave out, the full transcripts are JSON Lines files:$paths"
+  prompt+=$'\n'"They're large, so search them (for example with grep) instead of reading them whole."
+  prompt+=$'\n\n'"First, reply with a short merged summary: the shared goal, what's done, the open tasks, "
+  prompt+="and anything the sessions disagree on or that conflicts. Then wait for my instructions."
+  run_claude "$cwd" --name "$name" "$prompt"
+}
+
 delete_sessions() {
   local i ans
   for i in "${SELECTED[@]}"; do echo "  ${UIDS[i]} | ${TITLES[i]}"; done
@@ -415,8 +489,9 @@ clone_sessions() {
 
 # Reads and runs one command against the current (filtered) list. Returns 1 to quit.
 run_command() {
-  local cmd
-  echo "<n|id> open · p <n> preview · n [name] new · c <n,n-m|id...> clone · f <n> fork at match · d <n,n-m|id...> delete · q quit"
+  local cmd rest sel name fast
+  echo "<n|id> open · p <n> preview · n [name] new · c <n,n-m|id...> clone · f <n> fork at match"
+  echo "m <n,n...> [name] [--fast] merge · d <n,n-m|id...> delete · q quit"
   read -e -r -p "> " cmd || return 1
   cmd="$(echo "$cmd" | xargs)"
   [ -z "$cmd" ] && return 0
@@ -436,6 +511,13 @@ run_command() {
         else
           fork_at_match "${SELECTED[0]}" && return 0
         fi
+      fi ;;
+    "m "*)
+      rest=" ${cmd:2} " fast=0
+      [[ $rest == *" --fast "* ]] && { fast=1; rest="${rest// --fast / }"; }
+      read -r sel name <<< "$rest"
+      if parse_selection "$sel"; then
+        merge_sessions "$name" "$fast" && return 0
       fi ;;
     "d "*)
       parse_selection "${cmd:2}" && delete_sessions ;;

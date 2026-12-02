@@ -22,6 +22,7 @@ Filter [content]: redis
 - **Clone (fork) sessions.** Copies a session under a new ID, titled `<title>_forked`, so you can branch a conversation and keep the original.
 - **Fork from an earlier message.** Start a new session that continues from the turn where your search matched, leaving the original untouched (experimental, see below).
 - **Start named sessions** in the project's folder, without leaving the script.
+- **Merge sessions.** Start a new session that picks up two or more earlier ones, from handoff notes each session's own Claude writes.
 - **Delete sessions,** including their subagent transcripts and tool results, after a confirmation.
 - **Useful columns:** last modified, size, how many messages you typed, git branch, short ID and title (your `/rename` title, else Claude's generated title, else your first message).
 - **Finds the right project on its own** (see below).
@@ -102,6 +103,7 @@ Commands use the numbers of the list you're looking at, so you can filter first 
 | `n` · `n my-feature` | Start a new session in the project's folder, with the given name (asked for if left out) |
 | `c 3` · `c 1,4` · `c 2-5` | Clone one or more sessions |
 | `f 3` | Fork session #3 from the turn where the content search matched (experimental) |
+| `m 2,5 my-name` · `m 2,5 my-name --fast` | Merge sessions #2 and #5 into a new session called `my-name` (asked for if left out) |
 | `d 3` · `d 1,4` · `d 2-5` | Delete one or more sessions (asks to confirm) |
 | `q` | Quit |
 
@@ -115,6 +117,15 @@ claude --resume <id> --resume-session-at <last message of that turn> --fork-sess
 
 The new session keeps the conversation up to the end of that turn, so you can take it in a different direction. The original session is not changed. `--resume-session-at` is a hidden Claude Code option, documented for print mode, so this may not work in every version. If it fails, use `c` (clone) instead.
 
+#### Merging sessions (`m`)
+
+The transcripts aren't joined: two conversations back to back, with their tool calls and earlier summaries, would be confusing for Claude and could fill its context window. Instead:
+
+1. Each selected session writes its own handoff note (goal, current state, decisions and reasons, files changed, open tasks, gotchas). The script asks with `claude -p --resume <id> --no-session-persistence --tools ""`, so the Claude that already holds that conversation writes the note, with no tools and without saving anything. The original sessions are left unchanged.
+2. A new session starts with `claude --name <name>`, in the first session's folder. Its first message contains every note, the other sessions' folders, and the paths to the full transcripts so Claude can search them for details. It asks Claude to reply with a merged summary and to point out anything that conflicts before you continue.
+
+Writing each note takes one Claude call over that session's history, typically 10–60 seconds, and counts toward your usage. With `--fast`, the script skips those calls and builds a digest from each file instead: your prompts, the files Claude edited and its last reply. It's instant and free, but it misses most decisions and their reasons. The script also falls back to a digest when a note can't be written.
+
 ## How it works
 
 Claude Code stores each session as a JSON Lines file at `~/.claude/projects/<project>/<session-id>.jsonl`, with an optional `<session-id>/` folder for subagent transcripts and tool results. The script reads those files directly:
@@ -124,6 +135,7 @@ Claude Code stores each session as a JSON Lines file at `~/.claude/projects/<pro
 - **Clone** copies the file under a new UUID, rewrites the session ID on every line, appends a `custom-title` record (Claude Code uses the last one), and copies the side folder.
 - **Preview** finds the first matching line, then uses `jq` to show the messages you and Claude wrote around it. If the match is inside a tool call or its output, it marks the message that led to it.
 - **New** runs `claude --name <name>` from the project's folder.
+- **Merge** collects a handoff note (or digest) per session and starts a new named session with them as its first message.
 - **Delete** removes the file and its side folder.
 
 ## Compatibility
