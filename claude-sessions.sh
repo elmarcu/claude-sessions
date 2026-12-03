@@ -510,7 +510,7 @@ open tasks and next steps."
 # leaving the original as it was. Either way the file keeps every earlier message;
 # compacting only changes what Claude loads on resume.
 compact_session() {
-  local i=$1 focus=$2 clone=$3 title name ans id file cwd instr tokens
+  local i=$1 focus=$2 clone=$3 title name ans id file cwd instr tokens before after out
   title="$(base_title "$i")"
   if ((clone)); then
     read -e -r -p "Name for the compacted copy [${title}_compacted]: " name
@@ -530,11 +530,17 @@ transcript as JSON Lines that can be searched with grep: $file"
   command -v claude >/dev/null || { echo '`claude` not found on PATH'; return 1; }
   cwd="${CWDS[i]}"
   echo "Compacting $id (this can take a minute)..."
-  if ! (
+  # Claude can exit 0 without compacting (e.g. if it treats /compact as a plain
+  # prompt), so success means a new compaction marker landed in the file.
+  before="$(grep -c '"compact_boundary"' "$file")"
+  out="$(
     [ -n "$cwd" ] && [ -d "$cwd" ] && cd "$cwd"
-    claude -p --resume "$id" "/compact $instr" </dev/null
-  ); then
-    echo "Compaction failed."
+    claude -p --resume "$id" "/compact $instr" </dev/null 2>&1
+  )"
+  after="$(grep -c '"compact_boundary"' "$file")"
+  if [ "${after:-0}" -le "${before:-0}" ]; then
+    echo "Compaction failed: Claude didn't write a compaction marker to $file."
+    [ -n "$out" ] && printf 'Claude said:\n%s\n' "$(printf '%s\n' "$out" | tail -n 15)"
     return 1
   fi
   # Token counts Claude recorded in the compaction marker.
